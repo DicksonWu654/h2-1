@@ -69,7 +69,6 @@ _RESPONSE_ONLY_HEADERS = frozenset([b":status"])
 _CONNECT_REQUEST_ONLY_HEADERS = frozenset([b":protocol"])
 
 _TOKEN_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_SCHEME_RE = re.compile(rb"[A-Za-z][A-Za-z0-9+.-]*")
 _STATUS_RE = re.compile(rb"[0-9]{3}")
 _HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 _UNRESERVED = frozenset(
@@ -432,57 +431,42 @@ def _is_valid_uri_component(value: bytes, extra_allowed: bytes) -> bool:
     return True
 
 
-def _is_valid_authority(authority: bytes, allow_userinfo: bool) -> bool:
+def _is_valid_authority(
+    authority: bytes,
+    allow_userinfo: bool,
+    require_port: bool = False,
+) -> bool:
     if not authority:
         return False
     try:
-        authority_text = authority.decode("ascii")
-        parsed_authority = urlsplit(f"//{authority_text}")
+        parsed_authority = urlsplit(b"//" + authority)
         hostname = parsed_authority.hostname
         port = parsed_authority.port
     except (UnicodeDecodeError, ValueError):
         return False
 
     if (
-        parsed_authority.netloc != authority_text
+        parsed_authority.netloc != authority
         or parsed_authority.path
         or parsed_authority.query
         or parsed_authority.fragment
         or not hostname
-        or (port is not None and not 0 <= port <= 65535)
+        or (require_port and port is None)
     ):
         return False
 
-    host_port = authority_text
     if parsed_authority.username is not None or parsed_authority.password is not None:
         if not allow_userinfo:
             return False
-        userinfo, separator, host_port = authority_text.rpartition("@")
-        if (
-            not separator
-            or not _is_valid_uri_component(userinfo.encode("ascii"), b":")
-        ):
+        userinfo = parsed_authority.username or b""
+        if parsed_authority.password is not None:
+            userinfo += b":" + parsed_authority.password
+        if not _is_valid_uri_component(userinfo, b":"):
             return False
 
-    return _is_valid_authority_host_port(host_port)
-
-
-def _is_valid_authority_host_port(host_port: str) -> bool:
-    if host_port.startswith("["):
-        closing_bracket = host_port.find("]")
-        if closing_bracket == -1:
-            return False
-        suffix = host_port[closing_bracket + 1:]
-        return not suffix or (
-            suffix.startswith(":")
-            and (not suffix[1:] or suffix[1:].isdigit())
-        )
-
-    host, separator, port = host_port.partition(":")
     return (
-        bool(host)
-        and _is_valid_uri_component(host.encode("ascii"), b"")
-        and (not separator or not port or port.isdigit())
+        parsed_authority.netloc.startswith(b"[")
+        or _is_valid_uri_component(hostname, b"")
     )
 
 
@@ -491,10 +475,22 @@ def _is_valid_path(path: bytes) -> bool:
         return True
     if not path.startswith(b"/"):
         return False
-    path_part, separator, query = path.partition(b"?")
+
+    try:
+        parsed_path = urlsplit(b"http://h2.invalid" + path)
+    except ValueError:
+        return False
+
+    parsed_target = parsed_path.path
+    if b"?" in path:
+        parsed_target += b"?" + parsed_path.query
+
     return (
-        _is_valid_uri_component(path_part, b"/:@")
-        and (not separator or _is_valid_uri_component(query, b"/?:@"))
+        parsed_path.netloc == b"h2.invalid"
+        and not parsed_path.fragment
+        and parsed_target == path
+        and _is_valid_uri_component(parsed_path.path, b"/:@")
+        and _is_valid_uri_component(parsed_path.query, b"/?:@")
     )
 
 
@@ -503,7 +499,19 @@ def _validate_pseudo_header_value(name: bytes, value: bytes) -> None:
     if name in (b":method", b":protocol"):
         valid = _TOKEN_RE.fullmatch(value) is not None
     elif name == b":scheme":
-        valid = _SCHEME_RE.fullmatch(value) is not None
+        try:
+            parsed_scheme = urlsplit(value + b":")
+        except ValueError:
+            valid = False
+        else:
+            valid = (
+                bool(parsed_scheme.scheme)
+                and parsed_scheme.scheme == value.lower()
+                and not parsed_scheme.netloc
+                and not parsed_scheme.path
+                and not parsed_scheme.query
+                and not parsed_scheme.fragment
+            )
     elif name == b":status":
         valid = _STATUS_RE.fullmatch(value) is not None
     elif name == b":authority":
@@ -592,22 +600,13 @@ def _is_valid_connect_authority(authority: bytes | None) -> bool:
     An ordinary CONNECT :authority must contain a host and a numeric port:
     ``host:port`` or ``[ipv6]:port`` (RFC 9113, Section 8.5).
     """
-    if not authority or not _is_valid_authority(authority, allow_userinfo=False):
-        return False
-    authority_text = authority.decode("ascii")
-    parsed_authority = urlsplit(f"//{authority_text}")
-    port = parsed_authority.port
-
     return (
-        parsed_authority.netloc == authority_text
-        and parsed_authority.hostname is not None
-        and bool(parsed_authority.hostname)
-        and port is not None
-        and parsed_authority.username is None
-        and parsed_authority.password is None
-        and not parsed_authority.path
-        and not parsed_authority.query
-        and not parsed_authority.fragment
+        authority is not None
+        and _is_valid_authority(
+            authority,
+            allow_userinfo=False,
+            require_port=True,
+        )
     )
 
 

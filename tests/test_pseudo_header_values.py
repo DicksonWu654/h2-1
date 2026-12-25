@@ -83,6 +83,7 @@ def _request_with(name: bytes, value: bytes) -> list[tuple[bytes, bytes]]:
         (b":scheme", b""),
         (b":scheme", b"http /evil"),
         (b":scheme", b"https://example.com"),
+        (b":scheme", b"http://[::gg]"),
         (b":scheme", b"1https"),
         (b":path", b""),
         (b":path", b"/admin HTTP/1.1"),
@@ -289,9 +290,25 @@ def test_unrecognized_pseudo_value_name_is_ignored_by_value_validator() -> None:
     h2.utilities._validate_pseudo_header_value(b":custom", b"value")
 
 
-def test_malformed_bracketed_host_is_rejected() -> None:
-    """Reject a bracketed hostname that has no closing bracket."""
-    assert not h2.utilities._is_valid_authority_host_port("[::1")
+def test_malformed_bracketed_authority_is_rejected() -> None:
+    """Reject bracketed host syntax rejected by urllib.parse."""
+    assert not h2.utilities._is_valid_authority(b"[::1", allow_userinfo=False)
+
+
+def test_invalid_ipv6_authority_is_rejected() -> None:
+    """Reject invalid IPv6 literals rejected by urllib.parse."""
+    assert not h2.utilities._is_valid_authority(
+        b"[not-ipv6]:443",
+        allow_userinfo=False,
+    )
+
+
+def test_ipvfuture_authority_uses_stdlib_url_parser() -> None:
+    """Accept IPvFuture literals recognized by urllib.parse."""
+    assert h2.utilities._is_valid_authority(
+        b"[v1.foo]:443",
+        allow_userinfo=False,
+    )
 
 
 @pytest.mark.parametrize("authority", [None, b"", b"example.com:bad"])
