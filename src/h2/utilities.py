@@ -7,6 +7,7 @@ Utility functions that do not belong in a separate module.
 from __future__ import annotations
 
 import collections
+import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -66,6 +67,15 @@ _RESPONSE_ONLY_HEADERS = frozenset([b":status"])
 # A Set of pseudo headers that are only valid if the method is
 # CONNECT, see RFC 8441 § 5
 _CONNECT_REQUEST_ONLY_HEADERS = frozenset([b":protocol"])
+
+_TOKEN_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_SCHEME_RE = re.compile(rb"[A-Za-z][A-Za-z0-9+.-]*")
+_STATUS_RE = re.compile(rb"[0-9]{3}")
+_HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
+_UNRESERVED = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~",
+)
+_SUB_DELIMS = frozenset(b"!$&'()*+,;=")
 
 
 def _secure_headers(headers: Iterable[Header],
@@ -367,6 +377,7 @@ def _reject_pseudo_header_fields(headers: Iterable[Header],
     seen_pseudo_header_fields = set()
     seen_regular_header = False
     method = None
+    path = None
 
     for header in headers:
         if header[0][0] == SIGIL:
@@ -384,8 +395,11 @@ def _reject_pseudo_header_fields(headers: Iterable[Header],
                 msg = f"Received custom pseudo-header field {header[0]!r}"
                 raise ProtocolError(msg)
 
+            _validate_pseudo_header_value(header[0], header[1])
             if header[0] == b":method":
                 method = header[1]
+            elif header[0] == b":path":
+                path = header[1]
 
         else:
             seen_regular_header = True
@@ -394,20 +408,127 @@ def _reject_pseudo_header_fields(headers: Iterable[Header],
 
     # Check the pseudo-headers we got to confirm they're acceptable.
     _check_pseudo_header_field_acceptability(
-        seen_pseudo_header_fields, method, hdr_validation_flags,
+        seen_pseudo_header_fields, method, path, hdr_validation_flags,
     )
+
+
+def _is_valid_uri_component(value: bytes, extra_allowed: bytes) -> bool:
+    allowed = _UNRESERVED | _SUB_DELIMS | frozenset(extra_allowed)
+    index = 0
+    while index < len(value):
+        byte = value[index]
+        if byte in allowed:
+            index += 1
+        elif byte == ord("%"):
+            if (
+                index + 2 >= len(value)
+                or value[index + 1] not in _HEX_DIGITS
+                or value[index + 2] not in _HEX_DIGITS
+            ):
+                return False
+            index += 3
+        else:
+            return False
+    return True
+
+
+def _is_valid_authority(authority: bytes, allow_userinfo: bool) -> bool:
+    if not authority:
+        return False
+    try:
+        authority_text = authority.decode("ascii")
+        parsed_authority = urlsplit(f"//{authority_text}")
+        hostname = parsed_authority.hostname
+        port = parsed_authority.port
+    except (UnicodeDecodeError, ValueError):
+        return False
+
+    if (
+        parsed_authority.netloc != authority_text
+        or parsed_authority.path
+        or parsed_authority.query
+        or parsed_authority.fragment
+        or not hostname
+        or (port is not None and not 0 <= port <= 65535)
+    ):
+        return False
+
+    host_port = authority_text
+    if parsed_authority.username is not None or parsed_authority.password is not None:
+        if not allow_userinfo:
+            return False
+        userinfo, separator, host_port = authority_text.rpartition("@")
+        if (
+            not separator
+            or not _is_valid_uri_component(userinfo.encode("ascii"), b":")
+        ):
+            return False
+
+    return _is_valid_authority_host_port(host_port)
+
+
+def _is_valid_authority_host_port(host_port: str) -> bool:
+    if host_port.startswith("["):
+        closing_bracket = host_port.find("]")
+        if closing_bracket == -1:
+            return False
+        suffix = host_port[closing_bracket + 1:]
+        return not suffix or (
+            suffix.startswith(":")
+            and (not suffix[1:] or suffix[1:].isdigit())
+        )
+
+    host, separator, port = host_port.partition(":")
+    return (
+        bool(host)
+        and _is_valid_uri_component(host.encode("ascii"), b"")
+        and (not separator or not port or port.isdigit())
+    )
+
+
+def _is_valid_path(path: bytes) -> bool:
+    if path == b"*":
+        return True
+    if not path.startswith(b"/"):
+        return False
+    path_part, separator, query = path.partition(b"?")
+    return (
+        _is_valid_uri_component(path_part, b"/:@")
+        and (not separator or _is_valid_uri_component(query, b"/?:@"))
+    )
+
+
+def _validate_pseudo_header_value(name: bytes, value: bytes) -> None:
+    """Validate pseudo-header syntax using RFC 9113 and its referenced RFCs."""
+    if name in (b":method", b":protocol"):
+        valid = _TOKEN_RE.fullmatch(value) is not None
+    elif name == b":scheme":
+        valid = _SCHEME_RE.fullmatch(value) is not None
+    elif name == b":status":
+        valid = _STATUS_RE.fullmatch(value) is not None
+    elif name == b":authority":
+        valid = _is_valid_authority(value, allow_userinfo=True)
+    elif name == b":path":
+        valid = _is_valid_path(value)
+    else:
+        return
+
+    if not valid:
+        msg = f"Invalid value for pseudo-header {name!r}: {value!r}"
+        raise ProtocolError(msg)
 
 
 def _check_pseudo_header_field_acceptability(  # noqa: C901
         pseudo_headers: set[bytes | str] | set[bytes] | set[str],
         method: bytes | None,
+        path: bytes | None,
         hdr_validation_flags: HeaderValidationFlags,
 ) -> None:
     """
     Given the set of pseudo-headers present in a header block and the
-    validation flags, confirms that RFC 7540 allows them.
+    validation flags, confirms that RFC 9113 allows them.
     """
-    # Pseudo-header fields MUST NOT appear in trailers - RFC 7540 § 8.1.2.1
+    # Pseudo-header fields MUST NOT appear in trailers - RFC 9113 § 8.3.
     if hdr_validation_flags.is_trailer and pseudo_headers:
         msg = f"Received pseudo-header in trailer {pseudo_headers}"
         raise ProtocolError(msg)
@@ -433,21 +554,25 @@ def _check_pseudo_header_field_acceptability(  # noqa: C901
         is_extended_connect = is_connect and (b":protocol" in pseudo_headers)
 
         if is_connect and not is_extended_connect:
-            # Ordinary CONNECT (RFC 9113 s8.3):
+            # Ordinary CONNECT (RFC 9113 §8.5):
             # MUST NOT include :scheme or :path.
             if b":scheme" in pseudo_headers or b":path" in pseudo_headers:
                 msg = "Ordinary CONNECT MUST NOT include :scheme or :path"
                 raise ProtocolError(msg)
-            # :authority presence is enforced elsewhere; no extra asserts here.
+            _assert_header_in_set(b":authority", pseudo_headers)
         elif is_extended_connect:
             # Extended CONNECT (RFC 8441 s4): require the regular tuple.
             _assert_header_in_set(b":scheme", pseudo_headers)
             _assert_header_in_set(b":path", pseudo_headers)
-            # :authority presence validated by host/authority checker.
+            _assert_header_in_set(b":authority", pseudo_headers)
         else:
             # Non-CONNECT requests require :scheme and :path (RFC 9113 s8.3).
             _assert_header_in_set(b":scheme", pseudo_headers)
             _assert_header_in_set(b":path", pseudo_headers)
+
+        if path == b"*" and method != b"OPTIONS":
+            msg = "The * :path value is only valid for OPTIONS"
+            raise ProtocolError(msg)
 
         invalid_request_headers = pseudo_headers & _RESPONSE_ONLY_HEADERS
         if invalid_request_headers:
@@ -467,7 +592,7 @@ def _is_valid_connect_authority(authority: bytes | None) -> bool:
     An ordinary CONNECT :authority must contain a host and a numeric port:
     ``host:port`` or ``[ipv6]:port`` (RFC 9113, Section 8.5).
     """
-    if not authority:
+    if not authority or not _is_valid_authority(authority, allow_userinfo=False):
         return False
     try:
         authority_text = authority.decode("ascii")
@@ -509,15 +634,18 @@ def _validate_host_authority_header(headers: Iterable[Header]) -> Generator[Head
     authority_header_val = None
     host_header_val = None
     method = None
-    is_extended_connect = False
+    scheme = None
+    has_protocol = False
 
     for header in headers:
         if header[0] == b":authority":
             authority_header_val = header[1]
         elif header[0] == b":method":
             method = header[1]
+        elif header[0] == b":scheme":
+            scheme = header[1]
         elif header[0] == b":protocol":
-            is_extended_connect = is_extended_connect or bool(header[1])
+            has_protocol = True
         elif header[0] == b"host":
             if host_header_val is not None:
                 msg = "Request header block has multiple Host headers."
@@ -526,20 +654,48 @@ def _validate_host_authority_header(headers: Iterable[Header]) -> Generator[Head
 
         yield header
 
-    # If we have not-None values for these variables, then we know we saw
-    # the corresponding header.
-    authority_present = (authority_header_val is not None)
-    host_present = (host_header_val is not None)
+    _validate_request_authorities(
+        authority_header_val,
+        host_header_val,
+        method,
+        scheme,
+        has_protocol,
+    )
 
+
+def _validate_request_authorities(
+    authority_header_val: bytes | None,
+    host_header_val: bytes | None,
+    method: bytes | None,
+    scheme: bytes | None,
+    has_protocol: bool,
+) -> None:
     # It is an error for a request header block to contain neither
     # an :authority header nor a Host header.
-    if not authority_present and not host_present:
+    if authority_header_val is None and host_header_val is None:
         msg = "Request header block does not have an :authority or Host header."
         raise ProtocolError(msg)
 
     if (
+        host_header_val is not None
+        and not _is_valid_authority(host_header_val, allow_userinfo=False)
+    ):
+        msg = f"Invalid Host header value: {host_header_val!r}"
+        raise ProtocolError(msg)
+
+    if authority_header_val is not None and not _is_valid_authority(
+        authority_header_val,
+        allow_userinfo=(
+            method != b"CONNECT" and scheme is not None
+            and scheme.lower() not in (b"http", b"https")
+        ),
+    ):
+        msg = f"Invalid :authority header value: {authority_header_val!r}"
+        raise ProtocolError(msg)
+
+    if (
         method == b"CONNECT"
-        and not is_extended_connect
+        and not has_protocol
         and not _is_valid_connect_authority(authority_header_val)
     ):
         msg = (
@@ -551,9 +707,7 @@ def _validate_host_authority_header(headers: Iterable[Header]) -> Generator[Head
     # If we receive both headers, they should definitely match. Host names are
     # case-insensitive (RFC 3986 section 6.2.2.1).
     if (
-        authority_present
-        and host_present
-        and authority_header_val is not None
+        authority_header_val is not None
         and host_header_val is not None
         and authority_header_val.lower() != host_header_val.lower()
     ):
