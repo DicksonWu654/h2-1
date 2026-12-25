@@ -243,3 +243,65 @@ def test_http_authority_rejects_userinfo_case_insensitively(
     ]
     with pytest.raises(h2.exceptions.ProtocolError):
         list(validator(headers, flags))
+
+
+@pytest.mark.parametrize(("validator", "flags"), REQUEST_VALIDATORS)
+def test_invalid_escaped_userinfo_is_rejected(validator, flags) -> None:
+    """Reject malformed percent escapes in URI userinfo."""
+    headers = [
+        (b":method", b"GET"),
+        (b":scheme", b"custom"),
+        (b":authority", b"user%zz@example.com"),
+        (b":path", b"/"),
+    ]
+    with pytest.raises(h2.exceptions.ProtocolError):
+        list(validator(headers, flags))
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [(b":status", b"200"), (b":method", b"GET")],
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/"),
+            (b":status", b"200"),
+        ],
+    ],
+)
+def test_request_and_response_only_pseudo_headers_are_rejected(headers) -> None:
+    """Reject request pseudo-headers on responses and :status on requests."""
+    is_response = headers[0][0] == b":status"
+    flags = h2.utilities.HeaderValidationFlags(
+        is_client=is_response,
+        is_trailer=False,
+        is_response_header=is_response,
+        is_push_promise=False,
+    )
+    with pytest.raises(h2.exceptions.ProtocolError):
+        list(h2.utilities.validate_headers(headers, flags))
+
+
+def test_unrecognized_pseudo_value_name_is_ignored_by_value_validator() -> None:
+    """Keep unknown names for the field-name validator to reject."""
+    h2.utilities._validate_pseudo_header_value(b":custom", b"value")
+
+
+def test_malformed_bracketed_host_is_rejected() -> None:
+    """Reject a bracketed hostname that has no closing bracket."""
+    assert not h2.utilities._is_valid_authority_host_port("[::1")
+
+
+@pytest.mark.parametrize("authority", [None, b"", b"example.com:bad"])
+def test_invalid_ordinary_connect_authority_helper(authority) -> None:
+    """Reject missing or non-numeric-port ordinary CONNECT authorities."""
+    assert not h2.utilities._is_valid_connect_authority(authority)
+
+
+def test_empty_path_helper_rejects_path() -> None:
+    """Retain the dedicated empty-path validation error."""
+    flags = REQUEST_VALIDATORS[0][1]
+    with pytest.raises(h2.exceptions.ProtocolError, match="empty :path"):
+        list(h2.utilities._check_path_header([(b":path", b"")], flags))

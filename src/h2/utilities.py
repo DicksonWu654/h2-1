@@ -594,12 +594,9 @@ def _is_valid_connect_authority(authority: bytes | None) -> bool:
     """
     if not authority or not _is_valid_authority(authority, allow_userinfo=False):
         return False
-    try:
-        authority_text = authority.decode("ascii")
-        parsed_authority = urlsplit(f"//{authority_text}")
-        port = parsed_authority.port
-    except (UnicodeDecodeError, ValueError):
-        return False
+    authority_text = authority.decode("ascii")
+    parsed_authority = urlsplit(f"//{authority_text}")
+    port = parsed_authority.port
 
     return (
         parsed_authority.netloc == authority_text
